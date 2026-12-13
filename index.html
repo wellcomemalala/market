@@ -897,8 +897,12 @@ label.lbl{display:block;font-size:.8rem;font-weight:600;color:var(--ink2);margin
 <section class="pg" id="pg-history">
   <div id="hist-list-wrap">
     <div class="card">
-      <div class="card-hdr">ประวัติการซื้อของ</div>
+      <div class="card-hdr" style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap">
+        <span>ประวัติการซื้อของ</span>
+        <button class="btn btn-xs btn-ghost" id="hist-load-all-btn" onclick="loadAllMarketHistoryOnce()">📂 โหลดเกิน 60 วัน</button>
+      </div>
       <div class="card-body">
+        <div id="hist-window-note" style="font-size:.78rem;color:var(--ink3);margin-bottom:8px">⚡ แสดงรอบล่าสุด 60 วันเพื่อประหยัดโควต้า (กดปุ่มด้านบนเพื่อดูย้อนหลังทั้งหมด)</div>
         <div id="hist-list"><div class="empty"><div class="empty-icon">📅</div>ยังไม่มีประวัติ</div></div>
       </div>
     </div>
@@ -928,6 +932,7 @@ label.lbl{display:block;font-size:.8rem;font-weight:600;color:var(--ink2);margin
         <button class="btn btn-xs btn-green" id="rp-tab-week" onclick="setReportView('week')">📅 สัปดาห์</button>
         <button class="btn btn-xs btn-ghost" id="rp-tab-prod" onclick="setReportView('prod')">🧅 รายสินค้า</button>
         <button class="btn btn-xs btn-ghost" id="rp-tab-warn" onclick="setReportView('warn')">⚠️ ต้องดู</button>
+        <button class="btn btn-xs btn-ghost" id="rp-load-all-btn" onclick="loadAllMarketHistoryOnce()" title="ดึงข้อมูลเก่าเกิน 60 วันมาวิเคราะห์รวม">📂 โหลดเกิน 60 วัน</button>
         <button class="btn btn-xs btn-ghost" style="margin-left:auto" onclick="exportReportCsv()" title="ดาวน์โหลดข้อมูลดิบทั้งหมดไปเปิดใน Excel">⬇️ CSV</button>
       </div>
     </div>
@@ -2370,9 +2375,10 @@ function startSession(){
   // กันรอบซ้อน: ถ้ามีรอบที่กำลังจดค้างอยู่แล้ว ให้กลับไปที่รอบเดิมแทนที่จะสร้างใหม่ทับ
   // เดิม: เช็คจาก S.sessions cache ในเครื่องอย่างเดียว ถ้าเปิดพร้อมกันหลายเครื่องแล้วกดปุ่มพร้อมกัน
   // cache ของแต่ละเครื่องอาจยังไม่ทันอัปเดต ทำให้สร้างรอบซ้อนกันได้ — แก้โดยเช็คข้อมูลสดจาก Firebase ก่อนสร้างจริง
-  R.sessions().once('value').then(snap=>{
-    const all=snap.val()||{};
-    S.sessions=all;
+  R.sessions().orderByChild('date').startAt(mkLiveCutoffISO()).once('value').then(snap=>{
+    const recent=snap.val()||{};
+    S.sessions=Object.assign({}, _olderSessionsCache, recent);
+    const all=S.sessions;
     const open=Object.entries(all).filter(([,s])=>!s.completed)
       .sort((a,b)=>(b[1].createdAt||0)-(a[1].createdAt||0));
     if(open.length){
@@ -3490,6 +3496,14 @@ function mkFmtBytes(n){
 }
 function renderCompactCard(){
   const el=document.getElementById('compact-card'); if(!el) return;
+  if(!_allHistoryLoaded){
+    el.innerHTML=`<div style="font-weight:700;margin-bottom:4px">🗜️ บีบอัดรอบเก่า (เกิน ${COMPACT_DAYS} วัน)</div>
+      <div style="font-size:.82rem;color:var(--ink3);line-height:1.6;margin-bottom:10px">
+        ปกติระบบโหลดเฉพาะ 60 วันล่าสุดเพื่อประหยัดโควต้า กดปุ่มด้านล่างเพื่อตรวจเช็ครอบที่เก่ากว่า ${COMPACT_DAYS} วันสำหรับบีบอัด
+      </div>
+      <button class="btn btn-ghost" style="width:100%" onclick="loadAllMarketHistoryOnce()">🔍 ตรวจเช็ครอบเก่าเกิน ${COMPACT_DAYS} วัน</button>`;
+    return;
+  }
   const sc=mkScanCompact(); const cutoff=sc.cutoff, list=sc.list;
   const all=Object.values(S.sessions||{}).filter(x=>x);
   const closed=all.filter(x=>x.shoppingDone).length;
@@ -3532,6 +3546,18 @@ function runCompact(){
     });
     if(!n){ toast('ไม่มีรอบที่บีบอัดได้'); return; }
     db.ref().update(updates).then(()=>{
+      list.forEach(x=>{
+        if(_olderSessionsCache[x.sid]){
+          if(updates[`${ROOT}/sessions/${x.sid}/log`]) _olderSessionsCache[x.sid].log=updates[`${ROOT}/sessions/${x.sid}/log`];
+          delete _olderSessionsCache[x.sid].entries;
+          _olderSessionsCache[x.sid].compactedAt=now;
+        }
+        if(S.sessions[x.sid]){
+          if(updates[`${ROOT}/sessions/${x.sid}/log`]) S.sessions[x.sid].log=updates[`${ROOT}/sessions/${x.sid}/log`];
+          delete S.sessions[x.sid].entries;
+          S.sessions[x.sid].compactedAt=now;
+        }
+      });
       toast('✅ บีบอัดแล้ว '+n+' รอบ'+(built?(' · สร้างปูมใหม่ '+built):'')+(skip?(' · ข้าม '+skip):''),3500);
       renderCompactCard();
     }).catch(fbErr);
@@ -3559,7 +3585,22 @@ function markDone(){
 // ══════════════════════════════════════════════
 // HISTORY
 // ══════════════════════════════════════════════
+function syncHistoryLoadButtons(){
+  const hb=document.getElementById('hist-load-all-btn');
+  const hn=document.getElementById('hist-window-note');
+  const rb=document.getElementById('rp-load-all-btn');
+  if(_allHistoryLoaded){
+    if(hb){ hb.textContent='✅ โหลดครบทุกรอบแล้ว'; hb.disabled=true; }
+    if(hn){ hn.textContent='✅ แสดงประวัติครบทุกรอบตั้งแต่เปิดร้านแล้ว'; }
+    if(rb){ rb.textContent='✅ ข้อมูลครบทุกรอบ'; rb.disabled=true; }
+  } else {
+    if(hb){ hb.textContent=_loadingAllHistory?'⏳ กำลังโหลด...':'📂 โหลดเกิน 60 วัน'; hb.disabled=_loadingAllHistory; }
+    if(rb){ rb.textContent=_loadingAllHistory?'⏳ กำลังโหลด...':'📂 โหลดเกิน 60 วัน'; rb.disabled=_loadingAllHistory; }
+  }
+}
+
 function renderHistList(){
+  syncHistoryLoadButtons();
   document.getElementById('hist-list-wrap').style.display='';
   document.getElementById('hist-detail-wrap').style.display='none';
   const el=document.getElementById('hist-list');
@@ -3663,6 +3704,7 @@ function rpShiftWeek(n){ REPORT_STATE.weekOffset+=n; renderReport(); }
 function rpPickProd(v){ REPORT_STATE.pid=v; renderReport(); }
 
 function renderReport(){
+  syncHistoryLoadButtons();
   const v=REPORT_STATE.view;
   [['week','rp-tab-week'],['prod','rp-tab-prod'],['warn','rp-tab-warn']].forEach(([k,id])=>{
     const b=document.getElementById(id);
@@ -3991,6 +4033,9 @@ function reopenSession(sid){
       patch.entries=entriesFromLog(sess);
     }
     R.session(sid).update(patch).then(()=>{
+      if(sess?.date && sess.date < mkLiveCutoffISO()){
+        watchReopenedOldSession(sid);
+      }
       toast('🔓 เปิดกลับมาแล้ว — ดูที่หน้า "สรุป"');closeHistDetail();
     }).catch(fbErr);
   },'เปิดกลับมา','btn-orange');
@@ -4022,6 +4067,8 @@ function deleteSession(sid){
   const sess=S.sessions[sid];
   showModal('ลบประวัติ',`ลบประวัติวันที่ ${fmtDate(sess?.date)}? ไม่สามารถย้อนกลับได้`,()=>{
     R.session(sid).remove().then(()=>{
+      delete _olderSessionsCache[sid];
+      delete S.sessions[sid];
       if(typeof walkStore!=='undefined'){delete walkStore[sid];saveWalkStore(walkStore);}
       if(typeof sumStore!=='undefined'){delete sumStore[sid];saveSumStore(sumStore);}
       toast('🗑️ ลบแล้ว');closeHistDetail();
@@ -4775,16 +4822,31 @@ R.settings().on('value',snap=>{
   }
   pinCheckRescue();
 });
-R.sessions().on('value',snap=>{
-  S.sessions=snap.val()||{};
+const LIVE_SESSION_DAYS = 60;
+let _recentSessionsMap = {};
+let _olderSessionsCache = {};
+let _allHistoryLoaded = false;
+let _loadingAllHistory = false;
+let _liveSessRef = null;
+let _liveSessCutoff = '';
+const _reopenedOldRefs = {};
+
+function mkLiveCutoffISO(){
+  const d = new Date();
+  d.setHours(0,0,0,0);
+  d.setDate(d.getDate() - LIVE_SESSION_DAYS);
+  const p = n => String(n).padStart(2,'0');
+  return d.getFullYear() + '-' + p(d.getMonth()+1) + '-' + p(d.getDate());
+}
+
+function onSessionsChanged(){
+  S.sessions = Object.assign({}, _olderSessionsCache, _recentSessionsMap);
   if(document.getElementById('pg-summary').classList.contains('on')) renderSummary();
   if(document.getElementById('pg-history').classList.contains('on')){
     if(viewingSessionId) openHistDetail(viewingSessionId); else renderHistList();
   }
+  if(document.getElementById('pg-report').classList.contains('on')) syncHistoryLoadButtons();
   if(document.getElementById('pg-jot').classList.contains('on')){
-    // เดิม: เรียก renderJotStart() ทุกครั้งที่ sessions อัปเดต (ซึ่งเกิดทุกครั้งที่ autosave ทำงาน)
-    // ทำให้หน้าเด้งกลับไป "จด" หน้าแรกเสมอ ไม่ว่าจะกำลังอยู่หน้าบอร์ดพนักงาน หรือหน้ากรอกของอยู่ก็ตาม
-    // แก้ใหม่: เช็คก่อนว่าผู้ใช้กำลังอยู่หน้าไหน แล้วรีเฟรชเฉพาะหน้านั้น ไม่สลับหน้าออกไปเอง
     const empVisible = document.getElementById('jot-emp').style.display!=='none';
     const boardVisible = document.getElementById('jot-board').style.display!=='none';
     if(empVisible){
@@ -4795,11 +4857,62 @@ R.sessions().on('value',snap=>{
       renderJotStart();
     }
   }
-  // [FIX #23] ถ้ามีแถวที่ปัดเปิดปุ่มค้างอยู่ อย่า re-render ทับ ไม่งั้นแถวจะหุปกลับเองคากลางมือ
   if(document.getElementById('pg-walk').classList.contains('on')){
     if(typeof _swOpenRow==='undefined'||!_swOpenRow) renderWalk();
   }
-});
+}
+
+function watchReopenedOldSession(sid){
+  if(_reopenedOldRefs[sid]) return;
+  const r = R.session(sid);
+  _reopenedOldRefs[sid] = r;
+  r.on('value', sn => {
+    if(sn.exists()) _olderSessionsCache[sid] = sn.val();
+    else delete _olderSessionsCache[sid];
+    onSessionsChanged();
+  });
+}
+
+function loadAllMarketHistoryOnce(cb){
+  if(_loadingAllHistory) return;
+  if(_allHistoryLoaded){ if(cb) cb(); return; }
+  _loadingAllHistory = true;
+  syncHistoryLoadButtons();
+  toast('⏳ กำลังโหลดประวัติเก่าทั้งหมด...');
+  const cutoff = _liveSessCutoff || mkLiveCutoffISO();
+  R.sessions().orderByChild('date').endAt(cutoff).once('value').then(snap => {
+    const older = snap.val() || {};
+    Object.entries(older).forEach(([sid, sess]) => {
+      if(!(sid in _recentSessionsMap)) _olderSessionsCache[sid] = sess;
+    });
+    _allHistoryLoaded = true;
+    _loadingAllHistory = false;
+    syncHistoryLoadButtons();
+    onSessionsChanged();
+    if(document.getElementById('pg-report').classList.contains('on')) renderReport();
+    if(document.getElementById('pg-setup').classList.contains('on')) renderCompactCard();
+    toast('✅ โหลดประวัติเก่าครบทุกรอบแล้ว');
+    if(cb) cb();
+  }).catch(err => {
+    _loadingAllHistory = false;
+    syncHistoryLoadButtons();
+    fbErr(err);
+  });
+}
+
+function watchRecentMarketSessions(){
+  const cutoff = mkLiveCutoffISO();
+  if(_liveSessRef && _liveSessCutoff === cutoff) return;
+  if(_liveSessRef) _liveSessRef.off();
+  _liveSessCutoff = cutoff;
+  _liveSessRef = R.sessions().orderByChild('date').startAt(cutoff);
+  _liveSessRef.on('value', snap => {
+    _recentSessionsMap = snap.val() || {};
+    onSessionsChanged();
+  });
+}
+watchRecentMarketSessions();
+setInterval(watchRecentMarketSessions, 300000);
 
 // [FIX #24] เดิม: เปิดแอปตอนไม่มีเน็ต หน้าจอว่างเฉยๆ ไม่บอกอะไรเลย คนใช้คิดว่าแอปค้าง
 // แก้แล้ว: มีแถบแจ้งด้านบน บอกชัดๆ ว่าไม่มีเน็ต/กำลังเชื่อมต่อ และหายเองเมื่อต่อเน็ตกลับได้
